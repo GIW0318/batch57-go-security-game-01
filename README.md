@@ -45,3 +45,16 @@ AppliedFrames() []uint64
 ```bash
 go test ./...
 ```
+
+## 两段重放
+
+```bash
+go run ./cmd/tick-replay
+```
+
+该命令运行同一条六帧确定性输入序列的两种交付路径：
+
+- `Replay 1`：每帧开槽、按乱序提交接受输入、封槽后写入迟到输入，再逐帧应用；迟到输入不进入状态摘要。
+- `Replay 2`：完成前 3 帧后创建检查点，保留第 4 帧空槽；在新引擎中 `Restore`，验证第 1 帧返回 `ErrTickApplied`，随后封槽、应用空帧并续跑第 5、6 帧。
+
+程序会逐帧比较帧号、已应用计数和状态摘要，任一不一致即以非零状态退出。最近一次完整输出保存在 `artifacts/tick_replay_report.txt`，末行应为 `REPLAY_ALIGNMENT_OK`。

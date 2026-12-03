@@ -1,11 +1,11 @@
 package task
 
 import (
+	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 )
-
-var errNotImplemented = errors.New("not implemented")
 
 var (
 	ErrInvalidConfig      = errors.New("invalid amplification config")
@@ -116,70 +116,316 @@ type ResponseAmplificationCap struct {
 
 // NewResponseAmplificationCap builds the module with the declared limits.
 func NewResponseAmplificationCap(cfg AmplificationConfig) (*ResponseAmplificationCap, error) {
-	return &ResponseAmplificationCap{cfg: cfg}, nil
+	if cfg.MaxPeers <= 0 || cfg.MaxRatio <= 0 || cfg.TrimUnit <= 0 ||
+		cfg.CredentialWindow <= 0 || len(cfg.Ratios) == 0 {
+		return nil, ErrInvalidConfig
+	}
+	for _, ratio := range cfg.Ratios {
+		if ratio <= 0 {
+			return nil, ErrInvalidConfig
+		}
+	}
+	for _, ratio := range cfg.Ratios {
+		if ratio > cfg.MaxRatio {
+			return nil, ErrRatioCeiling
+		}
+	}
+	ratios := make(map[string]int, len(cfg.Ratios))
+	for kind, ratio := range cfg.Ratios {
+		ratios[kind] = ratio
+	}
+	cfg.Ratios = ratios
+	return &ResponseAmplificationCap{
+		cfg:   cfg,
+		peers: make(map[string]*PeerState),
+		creds: make(map[string]*ValidationCredential),
+		trims: make([]TrimRecord, 0),
+	}, nil
 }
 
 // Config returns the limits the module was built with.
 func (m *ResponseAmplificationCap) Config() AmplificationConfig {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.cfg
 }
 
 // SetNow moves the logical tick used for credential windows and audit records.
 func (m *ResponseAmplificationCap) SetNow(tick int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.now = tick
 }
 
 // RegisterPeer adds one peer in the unverified state.
 func (m *ResponseAmplificationCap) RegisterPeer(peerID, address string) (PeerState, error) {
-	return PeerState{}, errNotImplemented
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if isBlank(peerID) || isBlank(address) {
+		return PeerState{}, ErrInvalidPeer
+	}
+	if _, ok := m.peers[peerID]; ok {
+		return PeerState{}, ErrPeerExists
+	}
+	if len(m.peers) >= m.cfg.MaxPeers {
+		return PeerState{}, ErrPeerLimit
+	}
+	peer := &PeerState{
+		ID:       peerID,
+		Address:  address,
+		State:    PeerUnverified,
+		Revision: 0,
+	}
+	m.peers[peerID] = peer
+	return *peer, nil
 }
 
 // UpdatePeerAddress rebinds a peer to a new source address.
 func (m *ResponseAmplificationCap) UpdatePeerAddress(peerID, address string) (PeerState, error) {
-	return PeerState{}, errNotImplemented
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if isBlank(peerID) || isBlank(address) {
+		return PeerState{}, ErrInvalidPeer
+	}
+	peer, ok := m.peers[peerID]
+	if !ok {
+		return PeerState{}, ErrPeerNotFound
+	}
+	peer.Address = address
+	peer.Revision++
+	peer.State = PeerUnverified
+	return *peer, nil
 }
 
 // IssueCredential emits one address-bound, time-windowed validation proof.
 func (m *ResponseAmplificationCap) IssueCredential(credentialID, peerID string) (ValidationCredential, error) {
-	return ValidationCredential{}, errNotImplemented
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if isBlank(credentialID) {
+		return ValidationCredential{}, ErrInvalidCredential
+	}
+	if _, ok := m.creds[credentialID]; ok {
+		return ValidationCredential{}, ErrCredentialExists
+	}
+	peer, ok := m.peers[peerID]
+	if !ok {
+		return ValidationCredential{}, ErrPeerNotFound
+	}
+	credential := &ValidationCredential{
+		ID:        credentialID,
+		PeerID:    peerID,
+		Address:   peer.Address,
+		IssuedAt:  m.now,
+		ExpiresAt: m.now + m.cfg.CredentialWindow,
+		State:     CredentialValid,
+	}
+	m.creds[credentialID] = credential
+	if peer.State == PeerUnverified {
+		peer.State = PeerCredentialIssued
+	}
+	return *credential, nil
 }
 
 // RedeemCredential verifies a peer when the presented address matches the proof.
 func (m *ResponseAmplificationCap) RedeemCredential(credentialID, address string) (PeerState, error) {
-	return PeerState{}, errNotImplemented
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	credential, ok := m.creds[credentialID]
+	if !ok {
+		return PeerState{}, ErrCredentialNotFound
+	}
+	peer := m.peers[credential.PeerID]
+	if credential.State == CredentialRedeemed {
+		return *peer, nil
+	}
+	if m.now >= credential.ExpiresAt {
+		credential.State = CredentialExpired
+		return PeerState{}, ErrCredentialExpired
+	}
+	if address != credential.Address || peer.Address != credential.Address {
+		return PeerState{}, ErrAddressMismatch
+	}
+	credential.State = CredentialRedeemed
+	peer.State = PeerVerified
+	return *peer, nil
 }
 
 // PeerStateOf returns one peer record.
 func (m *ResponseAmplificationCap) PeerStateOf(peerID string) (PeerState, bool) {
-	return PeerState{}, false
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	peer, ok := m.peers[peerID]
+	if !ok {
+		return PeerState{}, false
+	}
+	return *peer, true
 }
 
 // CredentialOf returns one credential record.
 func (m *ResponseAmplificationCap) CredentialOf(credentialID string) (ValidationCredential, bool) {
-	return ValidationCredential{}, false
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	credential, ok := m.creds[credentialID]
+	if !ok {
+		return ValidationCredential{}, false
+	}
+	return *credential, true
 }
 
 // AdmitResponse sizes one response against the peer's verification state.
 func (m *ResponseAmplificationCap) AdmitResponse(peerID, kind string, requestBytes, offeredBytes int, fullDigest string) (AmplificationDecision, error) {
-	return AmplificationDecision{}, errNotImplemented
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	peer, ok := m.peers[peerID]
+	if !ok {
+		return AmplificationDecision{}, ErrPeerNotFound
+	}
+	if requestBytes <= 0 || offeredBytes < 0 {
+		return AmplificationDecision{}, ErrInvalidSize
+	}
+	ratio, ok := m.cfg.Ratios[kind]
+	if !ok {
+		return AmplificationDecision{}, ErrUnknownKind
+	}
+	decision := AmplificationDecision{
+		PeerID:       peerID,
+		Kind:         kind,
+		RequestBytes: requestBytes,
+		OfferedBytes: offeredBytes,
+		FullDigest:   fullDigest,
+	}
+	if peer.State == PeerVerified || peer.State == PeerTrusted {
+		decision.Verified = true
+		decision.AllowedBytes = offeredBytes
+		decision.Reason = DecisionReasonVerified
+		return decision, nil
+	}
+	rawCap := int64(requestBytes) * int64(ratio)
+	allowed := rawCap / int64(m.cfg.TrimUnit) * int64(m.cfg.TrimUnit)
+	if allowed > int64(offeredBytes) {
+		allowed = int64(offeredBytes)
+	}
+	decision.AllowedBytes = int(allowed)
+	if offeredBytes > decision.AllowedBytes {
+		decision.Trimmed = true
+		decision.TrimmedBytes = offeredBytes - decision.AllowedBytes
+		decision.Reason = DecisionReasonTrimmed
+		m.seq++
+		m.trims = append(m.trims, TrimRecord{
+			Sequence:     m.seq,
+			Tick:         m.now,
+			PeerID:       peerID,
+			Kind:         kind,
+			RequestBytes: requestBytes,
+			OfferedBytes: offeredBytes,
+			AllowedBytes: decision.AllowedBytes,
+			TrimmedBytes: decision.TrimmedBytes,
+			FullDigest:   fullDigest,
+		})
+	} else {
+		decision.Reason = DecisionReasonWithinCap
+	}
+	return decision, nil
 }
 
 // PromoteTrusted moves a verified peer into the trusted set.
 func (m *ResponseAmplificationCap) PromoteTrusted(peerID string) (PeerState, error) {
-	return PeerState{}, errNotImplemented
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	peer, ok := m.peers[peerID]
+	if !ok {
+		return PeerState{}, ErrPeerNotFound
+	}
+	if peer.State == PeerTrusted {
+		return *peer, nil
+	}
+	if peer.State != PeerVerified {
+		return PeerState{}, ErrPeerNotVerified
+	}
+	peer.State = PeerTrusted
+	return *peer, nil
 }
 
 // TrimRecords lists the trimming audit entries in occurrence order.
 func (m *ResponseAmplificationCap) TrimRecords() []TrimRecord {
-	return nil
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	records := make([]TrimRecord, len(m.trims))
+	copy(records, m.trims)
+	return records
+}
+
+const snapshotVersion = 1
+
+type snapshotPayload struct {
+	Version     int                    `json:"version"`
+	Now         int64                  `json:"now"`
+	Sequence    int64                  `json:"sequence"`
+	Peers       []PeerState            `json:"peers"`
+	Credentials []ValidationCredential `json:"credentials"`
+	Trims       []TrimRecord           `json:"trims"`
 }
 
 // Snapshot exports peers, credentials, trimming records and the tick counter.
 func (m *ResponseAmplificationCap) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	payload := snapshotPayload{
+		Version:     snapshotVersion,
+		Now:         m.now,
+		Sequence:    m.seq,
+		Peers:       make([]PeerState, 0, len(m.peers)),
+		Credentials: make([]ValidationCredential, 0, len(m.creds)),
+		Trims:       make([]TrimRecord, len(m.trims)),
+	}
+	copy(payload.Trims, m.trims)
+	for _, peer := range m.peers {
+		payload.Peers = append(payload.Peers, *peer)
+	}
+	for _, credential := range m.creds {
+		payload.Credentials = append(payload.Credentials, *credential)
+	}
+	data, err := json.Marshal(&payload)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 // Restore loads a snapshot atomically.
 func (m *ResponseAmplificationCap) Restore(data []byte) error {
-	return errNotImplemented
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(data) == 0 {
+		return ErrBadSnapshot
+	}
+	var payload snapshotPayload
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return ErrBadSnapshot
+	}
+	if payload.Version != snapshotVersion {
+		return ErrBadSnapshot
+	}
+	peers := make(map[string]*PeerState, len(payload.Peers))
+	for _, peer := range payload.Peers {
+		peerCopy := peer
+		peers[peerCopy.ID] = &peerCopy
+	}
+	credentials := make(map[string]*ValidationCredential, len(payload.Credentials))
+	for _, credential := range payload.Credentials {
+		credentialCopy := credential
+		credentials[credentialCopy.ID] = &credentialCopy
+	}
+	trims := make([]TrimRecord, len(payload.Trims))
+	copy(trims, payload.Trims)
+	m.now = payload.Now
+	m.seq = payload.Sequence
+	m.peers = peers
+	m.creds = credentials
+	m.trims = trims
+	return nil
+}
+
+func isBlank(value string) bool {
+	return strings.TrimSpace(value) == ""
 }

@@ -1,7 +1,12 @@
 package task
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -31,14 +36,12 @@ const (
 	RecordRevoked  = "revoked"
 )
 
-// VaultConfig carries the hard limits and the record lifetime.
 type VaultConfig struct {
 	MaxPendingPerBrowser int
 	MaxPendingPerClient  int
 	RecordTTL            time.Duration
 }
 
-// BeginRequest is one authorization request about to leave the service.
 type BeginRequest struct {
 	OriginSession string
 	BrowserID     string
@@ -48,7 +51,6 @@ type BeginRequest struct {
 	RedirectURI   string
 }
 
-// CorrelationGrant is the record summary returned when a request is registered.
 type CorrelationGrant struct {
 	State         string
 	Nonce         string
@@ -60,24 +62,22 @@ type CorrelationGrant struct {
 	ExpiresAt     time.Time
 }
 
-// CorrelationRecord is the stored correlation record without plaintext secrets.
 type CorrelationRecord struct {
-	State          string
-	StateDigest    string
-	NonceDigest    string
-	OriginSession  string
-	BrowserID      string
-	ClientID       string
-	RedirectURI    string
-	Status         string
-	IssuedAt       time.Time
-	ExpiresAt      time.Time
-	ConsumedAt     time.Time
-	RevokedAt      time.Time
-	SessionGrantID string
+	State          string    `json:"state"`
+	StateDigest    string    `json:"stateDigest"`
+	NonceDigest    string    `json:"nonceDigest"`
+	OriginSession  string    `json:"originSession"`
+	BrowserID      string    `json:"browserId"`
+	ClientID       string    `json:"clientId"`
+	RedirectURI    string    `json:"redirectUri"`
+	Status         string    `json:"status"`
+	IssuedAt       time.Time `json:"issuedAt"`
+	ExpiresAt      time.Time `json:"expiresAt"`
+	ConsumedAt     time.Time `json:"consumedAt"`
+	RevokedAt      time.Time `json:"revokedAt"`
+	SessionGrantID string    `json:"sessionGrantId"`
 }
 
-// CallbackProof is one callback presented by the browser.
 type CallbackProof struct {
 	BrowserID   string
 	ClientID    string
@@ -86,7 +86,6 @@ type CallbackProof struct {
 	RedirectURI string
 }
 
-// SessionGrant is the login session established by a winning callback.
 type SessionGrant struct {
 	SessionID     string
 	ClientID      string
@@ -95,75 +94,250 @@ type SessionGrant struct {
 	EstablishedAt time.Time
 }
 
-// OidcCorrelationVault owns authorization correlation records and the
-// single-winner callback redemption.
 type OidcCorrelationVault struct {
-	cfg VaultConfig
-	now time.Time
-	mu  sync.Mutex
+	cfg         VaultConfig
+	now         time.Time
+	mu          sync.Mutex
+	order       []string
+	records     map[string]*CorrelationRecord
+	nextSession int
 }
 
-// NewOidcCorrelationVault builds an empty vault with the given limits.
 func NewOidcCorrelationVault(cfg VaultConfig) *OidcCorrelationVault {
-	return &OidcCorrelationVault{cfg: cfg}
+	return &OidcCorrelationVault{cfg: cfg, records: map[string]*CorrelationRecord{}}
 }
 
-// Config returns the limits the vault was built with.
-func (v *OidcCorrelationVault) Config() VaultConfig {
-	return v.cfg
-}
+func (v *OidcCorrelationVault) Config() VaultConfig { return v.cfg }
 
-// SetNow moves the module clock used for expiry decisions.
 func (v *OidcCorrelationVault) SetNow(now time.Time) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	v.now = now
 }
 
-// Begin registers one authorization correlation record.
+func digestValue(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])
+}
+
+func normalizeRedirect(uri string) string {
+	return strings.TrimRight(strings.ToLower(strings.TrimSpace(uri)), "/")
+}
+
+func (v *OidcCorrelationVault) pendingByBrowserLocked(browserID string) int {
+	n := 0
+	for _, rec := range v.records {
+		if rec.Status == RecordPending && rec.BrowserID == browserID {
+			n++
+		}
+	}
+	return n
+}
+
+func (v *OidcCorrelationVault) pendingByClientLocked(clientID string) int {
+	n := 0
+	for _, rec := range v.records {
+		if rec.Status == RecordPending && rec.ClientID == clientID {
+			n++
+		}
+	}
+	return n
+}
+
 func (v *OidcCorrelationVault) Begin(req BeginRequest) (CorrelationGrant, error) {
-	return CorrelationGrant{}, errNotImplemented
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if strings.TrimSpace(req.OriginSession) == "" || strings.TrimSpace(req.BrowserID) == "" ||
+		strings.TrimSpace(req.ClientID) == "" || strings.TrimSpace(req.State) == "" ||
+		strings.TrimSpace(req.Nonce) == "" || strings.TrimSpace(req.RedirectURI) == "" {
+		return CorrelationGrant{}, ErrInvalidRequest
+	}
+	if _, exists := v.records[req.State]; exists {
+		return CorrelationGrant{}, ErrStateExists
+	}
+	if v.cfg.MaxPendingPerBrowser > 0 && v.pendingByBrowserLocked(req.BrowserID) >= v.cfg.MaxPendingPerBrowser {
+		return CorrelationGrant{}, ErrBrowserLimit
+	}
+	if v.cfg.MaxPendingPerClient > 0 && v.pendingByClientLocked(req.ClientID) >= v.cfg.MaxPendingPerClient {
+		return CorrelationGrant{}, ErrClientLimit
+	}
+	rec := &CorrelationRecord{
+		State:         req.State,
+		StateDigest:   digestValue(req.State),
+		NonceDigest:   digestValue(req.Nonce),
+		OriginSession: req.OriginSession,
+		BrowserID:     req.BrowserID,
+		ClientID:      req.ClientID,
+		RedirectURI:   req.RedirectURI,
+		Status:        RecordPending,
+		IssuedAt:      v.now,
+		ExpiresAt:     v.now.Add(v.cfg.RecordTTL),
+	}
+	v.records[req.State] = rec
+	v.order = append(v.order, req.State)
+	return CorrelationGrant{
+		State:         rec.State,
+		Nonce:         req.Nonce,
+		OriginSession: rec.OriginSession,
+		BrowserID:     rec.BrowserID,
+		ClientID:      rec.ClientID,
+		RedirectURI:   rec.RedirectURI,
+		IssuedAt:      rec.IssuedAt,
+		ExpiresAt:     rec.ExpiresAt,
+	}, nil
 }
 
-// Lookup returns one record located by state.
 func (v *OidcCorrelationVault) Lookup(state string) (CorrelationRecord, bool) {
-	return CorrelationRecord{}, false
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	rec, ok := v.records[state]
+	if !ok {
+		return CorrelationRecord{}, false
+	}
+	return *rec, true
 }
 
-// Complete redeems one callback and establishes at most one session.
 func (v *OidcCorrelationVault) Complete(proof CallbackProof) (SessionGrant, error) {
-	return SessionGrant{}, errNotImplemented
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	rec, ok := v.records[proof.State]
+	if !ok {
+		return SessionGrant{}, ErrStateNotFound
+	}
+	switch rec.Status {
+	case RecordConsumed:
+		return SessionGrant{}, ErrStateConsumed
+	case RecordRevoked:
+		return SessionGrant{}, ErrStateRevoked
+	case RecordExpired:
+		return SessionGrant{}, ErrStateExpired
+	}
+	if !v.now.Before(rec.ExpiresAt) {
+		rec.Status = RecordExpired
+		rec.NonceDigest = ""
+		return SessionGrant{}, ErrStateExpired
+	}
+	if digestValue(proof.Nonce) != rec.NonceDigest {
+		return SessionGrant{}, ErrNonceMismatch
+	}
+	if proof.BrowserID != rec.BrowserID || proof.ClientID != rec.ClientID ||
+		normalizeRedirect(proof.RedirectURI) != normalizeRedirect(rec.RedirectURI) {
+		return SessionGrant{}, ErrBindingMismatch
+	}
+	v.nextSession++
+	sessionID := fmt.Sprintf("session-%d", v.nextSession)
+	rec.Status = RecordConsumed
+	rec.ConsumedAt = v.now
+	rec.SessionGrantID = sessionID
+	rec.NonceDigest = ""
+	return SessionGrant{
+		SessionID:     sessionID,
+		ClientID:      rec.ClientID,
+		BrowserID:     rec.BrowserID,
+		State:         rec.State,
+		EstablishedAt: v.now,
+	}, nil
 }
 
-// RevokeBySession revokes the pending records started by one origin session.
 func (v *OidcCorrelationVault) RevokeBySession(originSession string) int {
-	return 0
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	n := 0
+	for _, rec := range v.records {
+		if rec.Status == RecordPending && rec.OriginSession == originSession {
+			rec.Status = RecordRevoked
+			rec.RevokedAt = v.now
+			rec.NonceDigest = ""
+			n++
+		}
+	}
+	return n
 }
 
-// SweepExpired marks expired pending records and returns how many were swept.
 func (v *OidcCorrelationVault) SweepExpired() int {
-	return 0
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	n := 0
+	for _, rec := range v.records {
+		if rec.Status == RecordPending && !v.now.Before(rec.ExpiresAt) {
+			rec.Status = RecordExpired
+			rec.NonceDigest = ""
+			n++
+		}
+	}
+	return n
 }
 
-// PendingCount returns the number of pending records of one browser context.
 func (v *OidcCorrelationVault) PendingCount(browserID string) int {
-	return 0
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.pendingByBrowserLocked(browserID)
 }
 
-// PendingForClient returns the number of pending records of one caller.
 func (v *OidcCorrelationVault) PendingForClient(clientID string) int {
-	return 0
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.pendingByClientLocked(clientID)
 }
 
-// RecordCount returns the total number of records, including terminal ones.
 func (v *OidcCorrelationVault) RecordCount() int {
-	return 0
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return len(v.records)
 }
 
-// Snapshot exports every record with digests, bindings and absolute expiry.
+type vaultSnapshot struct {
+	Version     int                 `json:"version"`
+	Records     []CorrelationRecord `json:"records"`
+	NextSession int                 `json:"nextSession"`
+}
+
 func (v *OidcCorrelationVault) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	snap := vaultSnapshot{Version: 1, NextSession: v.nextSession}
+	for _, state := range v.order {
+		if rec, ok := v.records[state]; ok {
+			snap.Records = append(snap.Records, *rec)
+		}
+	}
+	return json.Marshal(snap)
 }
 
-// Restore replaces the whole vault state from a snapshot.
 func (v *OidcCorrelationVault) Restore(data []byte) error {
-	return errNotImplemented
+	if len(data) == 0 {
+		return ErrBadSnapshot
+	}
+	var snap vaultSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return ErrBadSnapshot
+	}
+	if snap.Version != 1 {
+		return ErrBadSnapshot
+	}
+	records := make(map[string]*CorrelationRecord, len(snap.Records))
+	order := make([]string, 0, len(snap.Records))
+	for i := range snap.Records {
+		rec := snap.Records[i]
+		if rec.State == "" || rec.StateDigest == "" {
+			return ErrBadSnapshot
+		}
+		switch rec.Status {
+		case RecordPending, RecordConsumed, RecordExpired, RecordRevoked:
+		default:
+			return ErrBadSnapshot
+		}
+		if _, dup := records[rec.State]; dup {
+			return ErrBadSnapshot
+		}
+		copied := rec
+		records[rec.State] = &copied
+		order = append(order, rec.State)
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.records = records
+	v.order = order
+	v.nextSession = snap.NextSession
+	return nil
 }

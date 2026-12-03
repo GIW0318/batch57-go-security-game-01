@@ -1,0 +1,54 @@
+ opened seg-1 (index=1, state=open)
+
+=== 跳跃后即时统一序列（缺口显式占位） ===
+seq  kind   存储段    迟到     来源段  注记
+1    event  seg-1  false  -    -
+2    gap    -      false  -    unobserved
+3    gap    -      false  -    unobserved
+4    event  seg-1  false  -    -
+ gap marks: {seq=2 note=unobserved filled=false}, {seq=3 note=unobserved filled=false}
+
+=== 封存 seg-1 ===
+ segment seg-1: state=sealed index=1 count=2 late=0 range=[1,4]
+   prevDigest = ""
+   digest     = 14279df6d1130e7f03a90ac333c00d4ac07f69d0ccd0efe6f02f3a5341173315
+   write order: {seq=1 payload="event-1-boot" late=false origin=""} -> {seq=4 payload="event-4-jump" late=false origin=""}
+
+ opened seg-2 (index=2, state=open)
+ segment seg-2: state=sealed index=2 count=3 late=2 range=[2,5]
+   prevDigest = "14279df6d1130e7f03a90ac333c00d4ac07f69d0ccd0efe6f02f3a5341173315"
+   digest     = c6fcaa6b655dc46024c8d6e31eca7515e4a1cec14554a4f04006f97bff6cae97
+   write order: {seq=5 payload="event-5-current" late=false origin=""} -> {seq=2 payload="event-2-late-replay" late=true origin="seg-1"} -> {seq=3 payload="event-3-late-replay" late=true origin="seg-1"}
+
+=== 补发后缺口清单（原注记保留，标记已填补） ===
+seq  note        filled
+2    unobserved  true
+3    unobserved  true
+
+=== 最终统一序列（编号升序，同一编号仅一项） ===
+seq  kind   存储段    迟到     来源段    注记
+1    event  seg-1  false  -      -
+2    event  seg-2  true   seg-1  -
+3    event  seg-2  true   seg-1  -
+4    event  seg-1  false  -      -
+5    event  seg-2  false  -      -
+
+=== 交付对照：跳跃前后统一序列逐行对齐 ===
+seq  跳跃后即时序列(seg-1)              补发+封存后最终统一序列                                           封存摘要归属
+1    event@seg-1 "event-1-boot"  event@seg-1 [regular] "event-1-boot"                   seg-1 digest=14279df6d113…
+2    GAP 占位 note=unobserved      event@seg-2 [LATE origin=seg-1] "event-2-late-replay"  seg-2 digest=c6fcaa6b655d…
+3    GAP 占位 note=unobserved      event@seg-2 [LATE origin=seg-1] "event-3-late-replay"  seg-2 digest=c6fcaa6b655d…
+4    event@seg-1 "event-4-jump"  event@seg-1 [regular] "event-4-jump"                   seg-1 digest=14279df6d113…
+5    （尚未到达）                      event@seg-2 [regular] "event-5-current"                seg-2 digest=c6fcaa6b655d…
+
+=== 封存段摘要链（并排） ===
+segment  state   events(late)  first..last  digest         prevDigest
+seg-1    sealed  2(0)          1..4         14279df6d113…  -
+seg-2    sealed  3(2)          2..5         c6fcaa6b655d…  14279df6d1130e7f03a90ac333c00d4ac07f69d0ccd0efe6f02f3a5341173315
+ chain head: segment=seg-2
+   digest    = c6fcaa6b655dc46024c8d6e31eca7515e4a1cec14554a4f04006f97bff6cae97
+   prevDigest= 14279df6d1130e7f03a90ac333c00d4ac07f69d0ccd0efe6f02f3a5341173315
+   signature = b8f3b20cdbd12ff4606a6d78a56edd924ab3dfea427a86ee3d5b9e03b97f28c7
+
+DEMO OK: gaps explicit, late replays relocated with origin,
+          sealed digests stable, chain/signature deterministic, snapshot restores.
